@@ -1,73 +1,146 @@
-# Projet final – Intégration de données et Apache Kafka (individuel)
+# Projet final V3 — Pipeline météo Open-Meteo
 
-Pipeline de données météo avec **Python, Apache Kafka, PostgreSQL, Redis et Streamlit**. Basé sur le sujet *Projet final V3* et le schéma « L'architecture du projet » du cours d'intégration. Travail réalisé individuellement (à faire valider par l'enseignant, car l'énoncé prévoit un binôme).
+**Master 1 IASI — Bases de Données Relationnelles et NoSQL — 2026–2027**  
+**Réalisation : individuelle (autorisation de l’enseignant à confirmer)**  
+**Dépôt :** [projet-final-kafka-meteo](https://github.com/iclidark/projet-final-kafka-meteo) (privé)  
+**Version prévue :** `v1.0` — **rendu : 15 décembre 2026, 23 h 59**
 
-## Démarrer depuis zéro (Windows + Docker Desktop)
+## Présentation
 
-1. Ouvrir ce dossier avec **PyCharm** ; lancer **Docker Desktop**.
-2. Dans le terminal PowerShell, depuis ce dossier : `Copy-Item .env.example .env`. Ouvrir `.env` et remplacer `POSTGRES_PASSWORD` par un mot de passe de développement personnel. Ne jamais publier `.env`.
-3. Lancer **une seule commande** : `docker compose up --build -d` (ou `docker compose up --build` pour voir les logs). Les images et les bibliothèques Python sont téléchargées automatiquement. Les services `historique` et `topics` sont des tâches finies : leur état `Exited (0)` est normal.
-4. Vérifier : `docker compose ps -a` puis `docker compose logs --tail 40 historique producteur consommateur`.
-5. Ouvrir le tableau de bord : **http://localhost:8501**. Le mode simulation est activé dans `.env.example` pour fonctionner immédiatement **sans connexion réseau**.
-6. Pour utiliser de vraies mesures Open-Meteo : changer `SIMULATION=false` dans `.env`, puis `docker compose up --build -d --force-recreate` (ou redémarrer les services avec `docker compose up --build -d`). Recharger l'historique : `docker compose run --rm historique`.
+Le projet collecte des mesures météorologiques pour **Paris** et **Lille** depuis l’API publique **Open-Meteo**. Les données historiques sont chargées par lots dans PostgreSQL ; les nouvelles observations sont diffusées par un **producteur Python** dans **Apache Kafka**, puis traitées par un **consommateur Python** qui écrit dans **PostgreSQL** et **Redis**. Un tableau de bord **Streamlit** expose une vue historique et une vue des dernières mesures.
 
-**Ports sur Windows** : Kafka `localhost:19092`, Redis `localhost:6380`, PostgreSQL `localhost:55432`, Streamlit `localhost:8501`. Les ports inhabituels évitent les conflits avec tes anciens TP (PostgreSQL 5432/5433, Redis 6379).
+Données : température à 2 m (°C), vitesse du vent à 10 m (km/h), station et horodatage UTC. Aucune donnée personnelle. L’architecture détaillée se trouve dans [`ARCHITECTURE.md`](ARCHITECTURE.md) ; les preuves et procédures de vérification dans [`TESTS.md`](TESTS.md).
 
-**pgAdmin 4** : `Register > Server` ; *Host* `localhost`, *Port* `55432`, *Maintenance database* et *Database* : valeur de `POSTGRES_DB` (`meteo_projet`), *Username* : `POSTGRES_USER` (`meteo`), *Password* : valeur dans `.env`. Cette instance PostgreSQL Docker est **indépendante** de toute autre base déjà visible dans pgAdmin.
+## Démarrer depuis zéro (Windows / PyCharm + Docker Desktop)
 
-**Dans PyCharm** : ouvrir ce dossier comme projet, sélectionner Python 3.11+ ; pour exécuter des scripts hors Docker, créer un environnement virtuel puis `python -m pip install -r requirements.txt` et lancer `python -m app.historique --simulation`, `python -m app.producteur --simulation` ou `python -m app.consommateur`. `python-dotenv` charge `.env` quand le répertoire de travail est la racine du projet. Les services Docker doivent rester actifs. Pour le rendu, privilégier **la stack conteneurisée**, sans démarrer une deuxième copie de chaque script dans PyCharm.
-
-## Cadrage
-
-- **API** : [Open-Meteo Forecast API](https://open-meteo.com/en/docs) (`https://api.open-meteo.com/v1/forecast`) et [Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api) (`https://archive-api.open-meteo.com/v1/archive`). Données : température à 2 m (°C), vent à 10 m (km/h). API gratuite sans clé pour usage non commercial ; limites de débit et d'usage selon [documentation officielle](https://open-meteo.com/en/terms). Collecte actuelle toutes les 300 secondes (configurable) ; les valeurs `current` ont une résolution de l'ordre de 15 minutes et la fréquence de renouvellement réelle varie selon les modèles météo. La collecte toutes les 5 minutes ne signifie **pas** que les données changent toutes les 5 minutes.
-- **Stations** : `paris` (48.8566, 2.3522) et `lille` (50.6292, 3.0573), personnalisables via `STATIONS` dans `.env`. Aucune donnée personnelle.
-- **Clé naturelle** : `(station_id, horodatage)` dans PostgreSQL ; contrainte `PRIMARY KEY`. Rejouer une mesure provoque `ON CONFLICT DO UPDATE` au lieu d'un doublon.
-- **Schéma SQL** : `sql/init.sql` crée `mesure` avec horodatage UTC `timestamptz`, bornes `CHECK` et table `rejet` avec contenu brut `jsonb` et raison. Dans pgAdmin : `SELECT station_id, count(*) FROM mesure GROUP BY station_id;` et `SELECT * FROM rejet ORDER BY recu_le DESC;`.
-- **Clé Kafka** : identifiant de station (`paris`, `lille`). Ainsi, à nombre de partitions fixé, les événements d'une station restent dans une partition et conservent leur ordre de publication. Les topics sont `mesures` et `mesures_rejets`.
-- **Redis** : `meteo:latest:<station>` = JSON de la dernière mesure de chaque station (STRING) ; `meteo:temperatures` = sorted set `station → température`. Opérations `SET`/`ZADD` conditionnelles, donc sans compteur qui augmenterait deux fois lors d'un rejeu.
-
-## Historique (lots)
-
-`app/historique.py` charge **31 jours** (du jour J-31 au jour J-1) ; sauvegarde chaque réponse brute en JSON Lines dans `data/raw/historique_<station>.jsonl`, conserve le champ `reponse_api` d'origine et la date de collecte, puis valide les mesures (types, UTC, bornes et valeurs manquantes). Les invalides vont dans `rejet`. L'historique est incrémental : la prochaine exécution repart de la dernière date historique chargée, avec **un jour de chevauchement**. L'UPSERT PostgreSQL absorbe les doublons. Les fichiers bruts ne sont pas suivis dans Git.
-
-Vérifier l'absence de doublons après deux exécutions :
+**Prérequis :** Git, Docker Desktop fonctionnel. Python/PyCharm et pgAdmin 4 sont utiles pour le développement et l’inspection, mais ne sont pas indispensables au fonctionnement de la stack Docker.
 
 ```powershell
-docker compose run --rm historique
-docker compose run --rm historique
-docker compose exec postgres psql -U meteo -d meteo_projet -c "SELECT station_id, count(*) FROM mesure GROUP BY station_id;"
+# Après clonage : à faire UNE seule fois
+Copy-Item .env.example .env
+# Modifier ensuite POSTGRES_PASSWORD dans .env avant le lancement.
+
+# Démarrage de tous les services (une commande)
+docker compose up --build -d
+
+# Vérifications
+docker compose ps -a
+docker compose logs --tail 30 historique producteur consommateur
 ```
 
-(Remplacer `meteo` / `meteo_projet` si tu modifies `.env`.) En mode simulation, 31 jours × 24 heures × 2 stations produisent initialement **1 488 mesures**. Les données de simulation sont **artificielles** ; pour satisfaire l'exigence de **données réelles**, exécuter aussi le mode Open-Meteo (`SIMULATION=false`) avant le rendu et conserver les preuves du chargement réel.
-
-## Flux quasi temps réel et résilience
-
-`app/producteur.py` interroge Open-Meteo toutes les 5 minutes avec un timeout et des nouvelles tentatives sur HTTP 429 et 5xx ; envoie les mesures dans Kafka avec `acks=all` et producteur idempotent. `--simulation` (ou `SIMULATION=true`) génère une mesure toutes les 3 secondes, sans Internet. Le consommateur (`app/consommateur.py`) valide les événements, les écrit en PostgreSQL par `INSERT ... ON CONFLICT`, met à jour Redis (dernière mesure uniquement si timestamp plus récent, et classement) **puis seulement valide l'offset Kafka**.
-
-Une panne entre écriture SQL et validation de l'offset peut provoquer une relecture. PostgreSQL absorbe le doublon avec sa clé primaire et les données Redis sont des remplacements idempotents : pas de `INCR` incontrôlé. Les événements invalides sont enregistrés dans la table `rejet` et publiés dans le topic `mesures_rejets` sans bloquer la consommation normale. La table de rejets évite les doublons via un identifiant SHA-256 du contenu brut. Comme la publication vers le topic de rejets et la validation de l'offset ne sont pas atomiques, **le topic de rejets peut néanmoins recevoir le même message deux fois en cas de panne** ; c'est une limite à expliquer au correcteur.
-
-Test d'invalidation (sans API) :
+- **Tableau de bord :** <http://localhost:8501>.
+- **Base PostgreSQL sous pgAdmin 4 :** `localhost:55432`, base `meteo_projet`, utilisateur `meteo`, mot de passe de `.env`.
+- **Kafka :** `localhost:19092` ; **Redis :** `localhost:6380` (accès depuis Windows).
+- Les conteneurs `historique` et `topics` sont des **tâches ponctuelles** : `Exited (0)` signifie qu’ils ont terminé normalement.
+- `.env.example` démarre en **mode simulation**, avec deux événements toutes les 3 secondes environ. Le mode simulation fonctionne sans accès à Open-Meteo, une fois les images Docker disponibles.
+- Pour la collecte réelle : définir `SIMULATION=false` dans `.env`, puis recréer le producteur pour lui transmettre la nouvelle variable :
 
 ```powershell
-docker compose exec producteur python -m app.envoyer_invalide
-docker compose exec postgres psql -U meteo -d meteo_projet -c "SELECT source, raison FROM rejet ORDER BY recu_le DESC LIMIT 5;"
-docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:29092 --topic mesures_rejets --from-beginning --timeout-ms 5000
+docker compose up -d --force-recreate --no-deps producteur
+# Contrôle de la variable transmise au conteneur
+docker compose exec producteur python -c "import os; print(os.getenv('SIMULATION'))"
 ```
+
+**Ne pas utiliser `docker compose down -v`** : cette commande supprime les volumes et donc les données persistantes. Arrêt simple : `docker compose down`.
+
+## Cadrage et modélisation
+
+### API et fréquence
+
+- **Historique :** <https://archive-api.open-meteo.com/v1/archive> avec `hourly=temperature_2m,wind_speed_10m` et `timezone=GMT`.
+- **Mesures actuelles :** <https://api.open-meteo.com/v1/forecast> avec `current=temperature_2m,wind_speed_10m` et `timezone=GMT`.
+- **Stations :** `paris` (48.8566, 2.3522) et `lille` (50.6292, 3.0573), personnalisables avec `STATIONS`.
+- **Fréquence d'interrogation :** `COLLECT_INTERVAL_SECONDS=300`, soit **une collecte toutes les 5 minutes**. **Ce n’est pas la fréquence de renouvellement des valeurs météo** : les variables actuelles sont proposées à une résolution pouvant être de 15 minutes, et leur renouvellement dépend du modèle et de l’API. Il est donc normal que plusieurs collectes retournent la même observation.
+- **Limites :** accès HTTP soumis à la disponibilité et aux limites d’utilisation/quotas d’Open-Meteo ; ne pas multiplier inutilement les requêtes. Les erreurs 429 et 5xx déclenchent des tentatives avec délai, et les requêtes ont un timeout. Voir la [documentation Open-Meteo](https://open-meteo.com/en/docs) et ses [conditions d’utilisation](https://open-meteo.com/en/terms).
+
+### PostgreSQL : schéma et clé naturelle
+
+La clé naturelle de la mesure est **`(station_id, horodatage)`** : une seule observation par station et par instant. Le fichier `sql/init.sql` crée les tables suivantes :
+
+```sql
+CREATE TABLE IF NOT EXISTS mesure (
+    station_id       TEXT NOT NULL,
+    horodatage       TIMESTAMPTZ NOT NULL,
+    temperature_c    DOUBLE PRECISION NOT NULL CHECK (temperature_c BETWEEN -50 AND 60),
+    vent_kmh         DOUBLE PRECISION NOT NULL CHECK (vent_kmh BETWEEN 0 AND 300),
+    source           TEXT NOT NULL,
+    recu_le          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (station_id, horodatage)
+);
+CREATE INDEX IF NOT EXISTS idx_mesure_date ON mesure(horodatage DESC);
+CREATE TABLE IF NOT EXISTS rejet (
+    id              BIGSERIAL PRIMARY KEY,
+    evenement_id    TEXT NOT NULL UNIQUE,
+    recu_le         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    source          TEXT NOT NULL,
+    contenu         JSONB NOT NULL,
+    raison          TEXT NOT NULL
+);
+```
+
+Les insertions de mesures passent par **`INSERT ... ON CONFLICT (station_id, horodatage) DO UPDATE`**. Les rejets sont dédoublonnés avec un identifiant SHA-256 du contenu et de sa source.
+
+### Kafka : événements, clé et topics
+
+- Topic **`mesures`** : les observations valides ou à valider.
+- Topic **`mesures_rejets`** : les messages invalides et leur raison.
+- Clé Kafka = **identifiant de station** (`paris` ou `lille`). Une station reste dans la même partition, ce qui conserve **l’ordre de publication de ses événements** à l’intérieur de cette partition.
+- Producteur configuré avec `acks=all` et idempotence ; consommateur avec `enable.auto.commit=False` et validation manuelle de l’offset après les écritures.
+
+### Redis : structures choisies
+
+- **String** `meteo:latest:<station>` : dernière mesure normalisée en JSON (température, vent, horodatage).
+- **Sorted set** `meteo:temperatures` : station comme membre et température comme score, pour le classement.
+
+Le consommateur utilise un script Lua qui **n’écrase pas une mesure récente par une plus ancienne**. Les opérations `SET`/`ZADD` ne comptabilisent pas deux fois un événement relu.
+
+## Traitement par lots (historique)
+
+`app/historique.py` récupère **31 jours** (J-31 à J-1), une observation **horaire** par station : au lancement du 1er décembre 2026, **744 mesures par ville**, soit **1 488 mesures** pour Paris et Lille. Les réponses API d’origine sont conservées dans `data/raw/historique_<station>.jsonl`, une réponse brute par ligne JSON. Elles ne sont pas versionnées dans Git.
+
+Le pipeline nettoie les types, les unités, les dates UTC et les valeurs manquantes/hors limites. Les événements valides sont insérés par UPSERT ; les autres vont dans `rejet`. La reprise lit le dernier horodatage historique chargé et relit un jour de chevauchement pour assurer un chargement incrémental sans doublon. Le mode simulation permet un historique artificiel pour les tests, clairement identifié par la source `historique_simulation`.
+
+**Attention :** en passant de l’historique simulé à l’historique réel, la reprise incrémentale ne remplace pas automatiquement les 31 jours simulés ; il faut organiser un rechargement complet si ces valeurs artificielles avaient déjà été insérées.
+
+## Flux quasi temps réel et gestion des pannes
+
+`app/producteur.py` interroge périodiquement Open-Meteo, valide les valeurs, puis publie deux messages JSON (Paris et Lille) avec leurs clés Kafka. Le mode `SIMULATION=true` génère un flux artificiel sans Internet.
+
+`app/consommateur.py` lit `mesures`, valide l’événement, écrit d’abord en PostgreSQL, actualise ensuite Redis, puis valide l’offset. En cas de panne **avant validation de l’offset**, Kafka peut relire le même message : l’UPSERT PostgreSQL et les opérations Redis évitent les doublons logiques. La livraison est donc **au moins une fois**, avec traitements idempotents, et non une transaction atomique globale.
+
+Pour un message invalide : insertion de la raison dans la table `rejet`, puis publication dans `mesures_rejets`, sans arrêt du consommateur. Une panne entre la publication et la validation de l’offset peut créer un doublon dans le **topic** de rejets : c’est une limite connue.
 
 ## Restitution Streamlit
 
-Deux onglets : (1) **Historique** : graphique et tableau depuis PostgreSQL avec filtre de dates ; (2) **Temps réel** : dernière température/vent et classement des températures depuis Redis. Les vues utilisent délibérément deux sources distinctes, conformément à l'énoncé.
+- **Onglet Historique (PostgreSQL)** : choix Paris/Lille, plage de dates, courbes température/vent et tableau des mesures.
+- **Onglet Temps réel (Redis)** : dernière température/vent, horodatage de l’**observation météo**, classement des températures des stations.
+- Le bouton « Actualiser les données » relit PostgreSQL/Redis ; **il ne déclenche pas une nouvelle requête API**. Les mêmes valeurs peuvent rester affichées entre deux actualisations.
 
-## Structure et qualité
+## Structure du dépôt
 
-- `docker-compose.yml` : tous les services ; `Dockerfile` / `requirements.txt` : image Python commune.
-- `app/commun.py` : configuration API, validation, connexion SQL et écriture idempotente.
-- `app/historique.py`, `app/producteur.py`, `app/consommateur.py`, `app/tableau_de_bord.py` : traitements métier.
-- `app/envoyer_invalide.py` : test de bout en bout des rejets.
-- `sql/init.sql` : schéma relationnel ; `tests/test_validation.py` : tests `pytest` (`python -m pytest -q`).
+| Chemin | Rôle |
+|---|---|
+| `app/commun.py` | Configuration, validation, accès Open-Meteo et SQL |
+| `app/historique.py` | Couche brute et chargement historique |
+| `app/producteur.py` | Collecte périodique et publication Kafka |
+| `app/consommateur.py` | Kafka → PostgreSQL / Redis / topic des rejets |
+| `app/tableau_de_bord.py` | Interface Streamlit |
+| `app/envoyer_invalide.py` | Injection d’un événement volontairement invalide |
+| `sql/init.sql` | Tables PostgreSQL et contraintes |
+| `tests/test_validation.py` | Tests unitaires de validation |
+| `docker-compose.yml`, `Dockerfile` | Déploiement et orchestration |
+| `ARCHITECTURE.md`, `TESTS.md` | Architecture, commandes et résultats |
 
-**Répartition du travail :** projet réalisé intégralement par une personne : architecture, collecte, Kafka, PostgreSQL, Redis, interface, tests et documentation. L'accord de l'enseignant pour un rendu individuel doit être confirmé. **IA générative :** assistance utilisée pour élaborer la structure du projet, proposer le code de départ et la documentation ; les scripts doivent être testés, compris et, si nécessaire, corrigés par l'étudiant avant soumission.
+## Tests et éléments observés
 
-**Dépôt privé et secrets :** ne pas committer `.env`, les mots de passe, les fichiers de données brutes ou les dossiers `.venv`. L'enseignant doit être invité sur le dépôt avant l'échéance ; créer une étiquette Git `v1.0` au rendu final.
+Les captures du 1er décembre 2026 montrent : **744 mesures historiques `historique_api` par station**, une recherche de doublons retournant **0 ligne**, un rejet PostgreSQL pour température hors plage et **1 message** dans `mesures_rejets`, un redémarrage du consommateur, les deux onglets Streamlit fonctionnels et quatre publications successives à **14:52, 14:57, 15:02 et 15:07**. Des mesures `flux_api` sont visibles en base. Les tests de **clone neuf** et de **pytest** restent à effectuer/documenter si ce n’est pas déjà fait. Détails et commandes dans [`TESTS.md`](TESTS.md).
 
-**Arrêt** : `docker compose down` (conserve les volumes). Ne pas utiliser `docker compose down -v` sauf si tu veux **effacer définitivement** les données du projet.
+## Répartition du travail et usage de l’IA
+
+**Un seul développeur** a pris en charge le projet : cadrage, intégration et configuration, collecte, Kafka, PostgreSQL, Redis, interface, tests et documentation. **L’énoncé prévoit un binôme ; l’accord écrit de l’enseignant pour un rendu individuel reste à obtenir.** Il n’y a pas de second contributeur fictif.
+
+**IA générative utilisée** comme assistance à la conception de la structure initiale du projet, à la rédaction de code et à la documentation, ainsi qu’au diagnostic d’erreurs. Le fonctionnement a ensuite été vérifié dans Docker, pgAdmin 4, PyCharm et Streamlit ; toute affirmation de test dans ce README renvoie à un résultat observable.
+
+## Rendu, sécurité et version
+
+Dépôt **privé**, enseignant invité comme collaborateur avant l’échéance, puis **tag `v1.0` poussé** une fois les vérifications terminées. Ne jamais inclure `.env`, les mots de passe, les fichiers de mesures brutes ou `.venv` dans Git. Avant la création du tag : vérifier `git ls-files .env`, `git log --all -- .env`, les tests et `git status`.
